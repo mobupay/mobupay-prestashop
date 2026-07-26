@@ -1,0 +1,21 @@
+{
+  "name": "mobupay/mobupay-for-prestashop",
+  "description": "Module de paiement Mobupay pour PrestaShop (modele redirect / page hebergee).",
+  "type": "prestashop-module",
+  "license": "MIT",
+  "require": {
+    "php": ">=7.4",
+    "mobupay/mobupay-php": "*"
+  },
+  "repositories": [
+    {
+      "type": "path",
+      "url": "../../../sdk/php",
+      "options": { "symlink": false }
+    }
+  ],
+  "config": {
+    "optimize-autoloader": true,
+    "prepend-autoloader": false
+  }
+}
