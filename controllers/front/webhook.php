@@ -44,42 +44,79 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
             $this->respond(200);
         }
 
-        // Idempotence cote receiver : ignore un event deja traite.
+        // Idempotence cote receiver. L'evenement est RESERVE avant traitement, et pas
+        // seulement teste : verifier au debut puis enregistrer a la fin laisse une
+        // fenetre grande comme tout le traitement, dans laquelle une seconde livraison
+        // du meme evenement passe le test.
         $eventId = isset($event['id']) ? (string) $event['id'] : '';
-        if ($eventId !== '' && $this->alreadyProcessed($eventId)) {
+        if ($eventId !== '' && !$this->claimEvent($eventId, $orderId)) {
             $this->respond(200);
         }
 
+        // Verrou par COMMANDE. Le test d'idempotence ci-dessus ne protege que d'un
+        // evenement rejoue : il ne protege pas de DEUX evenements DIFFERENTS qui
+        // veulent tous deux marquer la commande payee. En capture automatique,
+        // `payment.authorized` et `payment.captured` sont emis dans le meme souffle et
+        // arrivent dans la meme seconde (mesure en recette le 2026-08-27 : deux POST
+        // horodates 01:33:27). Les deux voyaient alors la commande « non payee », les
+        // deux enregistraient un paiement, PrestaShop creait DEUX factures et
+        // rattachait les lignes aux deux : six lignes de paiement pour une commande, et
+        // un `total_paid_real` de 197,43 EUR sur une commande de 65,81 EUR.
+        $lock = 'mobupay_order_' . (int) $order->id;
+        Db::getInstance()->getValue('SELECT GET_LOCK("' . pSQL($lock) . '", 10)');
+
+        // RELECTURE DE LA COMMANDE UNE FOIS LE VERROU OBTENU. L'objet charge plus haut
+        // est une PHOTO prise avant l'attente : la livraison qui attendait le verrou
+        // reprend avec des valeurs perimees, et `Order::setCurrentState()` reecrit
+        // l'objet entier. C'est ainsi qu'un `total_paid_real` de 65,81 EUR, correctement
+        // ecrit par la premiere livraison, retombait a 0,00 EUR quelques millisecondes
+        // plus tard (mesure en recette le 2026-08-27) : la commande s'affichait « payee »
+        // et « rien recu » a la fois. La relecture rend aussi `getCurrentState()` juste,
+        // donc la garde d'etat cesse de laisser passer un second changement identique.
+        $order = new Order((int) $order->id);
+
         $paymentId = isset($data['paymentId']) ? (string) $data['paymentId'] : '';
+        if ($paymentId === '' && isset($data['id'])) {
+            $paymentId = (string) $data['id'];
+        }
         $type = isset($event['type']) ? (string) $event['type'] : '';
 
-        switch ($type) {
-            case 'payment.captured':
-            case 'payment.authorized':
-                $this->markPaid($order, $paymentId, $data);
-                break;
-            case 'payment.failed':
-                $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
-                break;
-            case 'payment.expired':
-            case 'payment.cancelled':
-                if (!$this->isPaid($order)) {
-                    $this->setState($order, (int) Configuration::get('PS_OS_CANCELED'));
-                }
-                break;
-            case 'payment.refunded':
-                $this->setState($order, (int) Configuration::get('PS_OS_REFUND'));
-                break;
-            case 'payment.partially_refunded':
-                // Remboursement partiel : trace en historique sans changer l'etat global.
-                break;
-            default:
-                break;
+        try {
+            switch ($type) {
+                case 'payment.captured':
+                case 'payment.authorized':
+                    $this->markPaid($order, $paymentId, $data);
+                    break;
+                case 'payment.failed':
+                    $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
+                    break;
+                case 'payment.expired':
+                case 'payment.cancelled':
+                    if (!$this->isPaid($order)) {
+                        $this->setState($order, (int) Configuration::get('PS_OS_CANCELED'));
+                    }
+                    break;
+                case 'payment.refunded':
+                    $this->setState($order, (int) Configuration::get('PS_OS_REFUND'));
+                    break;
+                case 'payment.partially_refunded':
+                    // Remboursement partiel : trace en historique sans changer l'etat global.
+                    break;
+                default:
+                    break;
+            }
+        } catch (Exception $e) {
+            // La reservation est rendue : sans cela, un echec transitoire condamnerait
+            // l'evenement, que Mobupay ne pourrait plus rejouer.
+            if ($eventId !== '') {
+                $this->releaseEvent($eventId);
+            }
+            Db::getInstance()->getValue('SELECT RELEASE_LOCK("' . pSQL($lock) . '")');
+            PrestaShopLogger::addLog('Mobupay webhook: traitement en echec: ' . $e->getMessage(), 3, null, 'Order', (int) $order->id);
+            $this->respond(500);
         }
 
-        if ($eventId !== '') {
-            $this->recordProcessed($eventId, $orderId);
-        }
+        Db::getInstance()->getValue('SELECT RELEASE_LOCK("' . pSQL($lock) . '")');
 
         $this->respond(200);
     }
@@ -108,6 +145,15 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
                 (int) $order->id
             );
             $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
+
+            return;
+        }
+
+        // Deuxieme filet, independant de l'etat : une transaction deja enregistree ne
+        // l'est pas une seconde fois. `isPaid()` seul ne suffit pas, l'etat pouvant
+        // n'etre pas encore ecrit quand deux livraisons se croisent.
+        if ($paymentId !== '' && $this->paymentAlreadyRecorded($order, $paymentId)) {
+            $this->setState($order, (int) Configuration::get('PS_OS_PAYMENT'));
 
             return;
         }
@@ -151,18 +197,35 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
         return $state && (bool) $state->paid;
     }
 
-    private function alreadyProcessed($eventId)
-    {
-        return (bool) Db::getInstance()->getValue(
-            'SELECT 1 FROM `' . _DB_PREFIX_ . 'mobupay_webhook_event` WHERE `event_id` = "' . pSQL($eventId) . '"'
-        );
-    }
-
-    private function recordProcessed($eventId, $orderId)
+    /**
+     * Reserve l'evenement. L'insertion EST le test : elle est atomique, la cle primaire
+     * `event_id` tranchant entre deux livraisons simultanees. Rend `false` si un autre
+     * appel l'a deja reserve.
+     */
+    private function claimEvent($eventId, $orderId)
     {
         Db::getInstance()->execute(
             'INSERT IGNORE INTO `' . _DB_PREFIX_ . 'mobupay_webhook_event` (`event_id`, `id_order`, `received_at`)
              VALUES ("' . pSQL($eventId) . '", ' . (int) $orderId . ', NOW())'
+        );
+
+        return (int) Db::getInstance()->Affected_Rows() > 0;
+    }
+
+    private function releaseEvent($eventId)
+    {
+        Db::getInstance()->execute(
+            'DELETE FROM `' . _DB_PREFIX_ . 'mobupay_webhook_event` WHERE `event_id` = "' . pSQL($eventId) . '"'
+        );
+    }
+
+    /** True si cette transaction Mobupay est deja enregistree sur la commande. */
+    private function paymentAlreadyRecorded(Order $order, $paymentId)
+    {
+        return (bool) Db::getInstance()->getValue(
+            'SELECT 1 FROM `' . _DB_PREFIX_ . 'order_payment`'
+            . ' WHERE `order_reference` = "' . pSQL($order->reference) . '"'
+            . ' AND `transaction_id` = "' . pSQL($paymentId) . '"'
         );
     }
 

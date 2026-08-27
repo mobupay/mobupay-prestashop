@@ -2,7 +2,7 @@
 <module>
     <name>mobupay</name>
     <displayName><![CDATA[Mobupay]]></displayName>
-    <version><![CDATA[1.0.0]]></version>
+    <version><![CDATA[1.1.0]]></version>
     <description><![CDATA[Acceptez les paiements par carte via Mobupay (page hebergee + webhook signe).]]></description>
     <author><![CDATA[Mobupay]]></author>
     <tab><![CDATA[payments_gateways]]></tab>

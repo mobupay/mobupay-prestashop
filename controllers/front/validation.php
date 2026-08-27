@@ -87,23 +87,64 @@ class MobupayValidationModuleFrontController extends ModuleFrontController
             $opts['email'] = $customer->email; // omis si absent (l'API n'accepte pas null)
         }
 
+        // PLAN-598 lot C1 — detail complet de la commande : articles, taxes par ligne,
+        // frais de port, remises, et coordonnees du client. Sans cela, le module
+        // Facturation ne pouvait produire qu'une facture a une seule ligne, sans nom
+        // ni adresse, donc non conforme.
+        $built = MobupayOrderPayload::build(
+            $order,
+            $currency,
+            (bool) Configuration::get('MOBUPAY_SEND_ORDER_DETAILS'),
+            (bool) Configuration::get('MOBUPAY_SEND_CUSTOMER_DETAILS'),
+            (string) Configuration::get('MOBUPAY_INVOICING')
+        );
+        foreach ($built['notes'] as $note) {
+            PrestaShopLogger::addLog('Mobupay order payload (order ' . $orderId . '): ' . $note, 1, null, 'Order', $orderId);
+        }
+
+        $idempotencyKey = 'ps-' . $orderId . '-' . $cart->secure_key;
+
         try {
             $session = $this->module->getClient()->createCheckoutSession(
-                [
-                    'reference' => $order->reference,
-                    'amount' => $amount,
-                    'currency' => $currency->iso_code,
-                ],
+                $built['order'],
                 $redirectUrl,
                 $notificationUrl,
                 $opts,
                 // Idempotency-Key stable : un rejeu reseau ne cree pas 2 paiements.
-                'ps-' . $orderId . '-' . $cart->secure_key
+                $idempotencyKey
             );
         } catch (\Mobupay\MobupayException $e) {
-            PrestaShopLogger::addLog('Mobupay createCheckoutSession failed (order ' . $orderId . '): ' . $e->getMessage(), 3, null, 'Order', $orderId);
-            $this->errors[] = $this->module->l('Le paiement n\'a pas pu être initialisé. Réessayez.', 'validation');
-            $this->redirectWithErrors();
+            // CEINTURE DE SECURITE. Depuis PLAN-598 lot A, le serveur n'oppose plus de
+            // refus a un encaissement dont les mentions de facturation manquent : il
+            // encaisse et laisse un brouillon a completer. Ce repli ne devrait donc
+            // plus se declencher. On le garde pour les boutiques dont le serveur
+            // Mobupay serait en retard d'une version, car un paiement ne doit JAMAIS
+            // echouer pour un motif de facturation.
+            $retried = null;
+            if (self::isInvoicingError($e) && isset($built['order']['invoicing'])) {
+                $fallback = $built['order'];
+                unset($fallback['invoicing']);
+                PrestaShopLogger::addLog('Mobupay: facturation refusee par l\'API, nouvelle tentative sans elle (order ' . $orderId . ')', 2, null, 'Order', $orderId);
+                try {
+                    $retried = $this->module->getClient()->createCheckoutSession(
+                        $fallback,
+                        $redirectUrl,
+                        $notificationUrl,
+                        $opts,
+                        $idempotencyKey
+                    );
+                    PrestaShopLogger::addLog('Mobupay: paiement accepte, mais la facture n\'a pas pu etre demandee, coordonnees client incompletes (order ' . $orderId . ')', 2, null, 'Order', $orderId);
+                } catch (\Mobupay\MobupayException $inner) {
+                    PrestaShopLogger::addLog('Mobupay: nouvelle tentative sans facturation en echec (order ' . $orderId . '): ' . $inner->getMessage(), 3, null, 'Order', $orderId);
+                }
+            }
+
+            if ($retried === null) {
+                PrestaShopLogger::addLog('Mobupay createCheckoutSession failed (order ' . $orderId . '): ' . $e->getMessage(), 3, null, 'Order', $orderId);
+                $this->errors[] = $this->module->l('Le paiement n\'a pas pu être initialisé. Réessayez.', 'validation');
+                $this->redirectWithErrors();
+            }
+            $session = $retried;
         }
 
         // Memorise l'id de paiement Mobupay (pour le webhook et le refund).
@@ -117,6 +158,19 @@ class MobupayValidationModuleFrontController extends ModuleFrontController
 
         // Fallback : pas d'URL renvoyee, on renvoie vers la confirmation.
         Tools::redirect($redirectUrl);
+    }
+
+    /**
+     * Vrai si le refus porte sur la FACTURATION et non sur le paiement. On teste le
+     * CODE d'erreur, jamais le message : celui-ci est traduit et reformule, s'y fier
+     * ferait rater le cas le jour ou il change d'un mot.
+     */
+    private static function isInvoicingError(\Mobupay\MobupayException $e)
+    {
+        $body = $e->getResponseBody();
+        $code = is_array($body) && isset($body['code']) ? (string) $body['code'] : '';
+
+        return $code !== '' && (strpos($code, 'INVOICING') !== false || strpos($code, 'BILLING') !== false);
     }
 
     private function redirectWithErrors()

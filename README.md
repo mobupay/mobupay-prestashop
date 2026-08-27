@@ -9,8 +9,7 @@ Module de paiement Mobupay pour PrestaShop. Modèle **redirect / page hébergée
 
 ## Prérequis
 
-- Une clé API Mobupay (`sk_test_*` pour tester, `sk_live_*` en production), depuis votre espace marchand > Développeurs > Clés API.
-- Le secret de signature des webhooks (`whsec_*`).
+- Une clé API Mobupay (`sk_test_*` pour tester, `sk_live_*` en production), depuis votre espace marchand > Développeurs > Clés API. **C'est le seul secret à saisir** : le secret de signature des webhooks est récupéré automatiquement à l'enregistrement.
 
 ## Construction du paquet (bundle du SDK)
 
@@ -35,8 +34,10 @@ composer install --no-dev --optimize-autoloader
 |---|---|
 | Titre affiché au client | `Carte bancaire (Mobupay)` |
 | Mode test (sandbox) | Oui pour démarrer (clé `sk_test_*`) |
-| Clé API de test / production | Vos clés `sk_test_*` / `sk_live_*` |
-| Secret de signature des webhooks | Votre `whsec_*` (`GET /api/v1/webhooks/signing-secret`) |
+| Clé API de test / production | Vos clés `sk_test_*` / `sk_live_*`. **Seul secret à saisir.** L'enregistrement vérifie la clé, récupère le secret de signature et vous dit dans quel environnement vous êtes |
+| Détail de la commande | Oui par défaut. Articles, taxes par ligne, frais de port, remises |
+| Coordonnées du client | Oui par défaut. Nom, adresse de facturation, téléphone, adresse de livraison. Nécessaire aux mentions obligatoires d'une facture |
+| Facture Mobupay | Non par défaut. Si des mentions manquent, le paiement aboutit quand même et la facture reste en brouillon à compléter |
 | Base API | `https://api.mobupay.nc` (ne modifier que sur instruction du support Mobupay) |
 
 **URL de webhook (`notificationUrl`)** affichée en haut de la page de configuration

@@ -32,7 +32,14 @@ if (file_exists(__DIR__ . '/vendor/autoload.php')) {
     require_once __DIR__ . '/lib/mobupay-php/src/CurlTransport.php';
     require_once __DIR__ . '/lib/mobupay-php/src/MobupayClient.php';
     require_once __DIR__ . '/lib/mobupay-php/src/Webhook.php';
+    // PLAN-598 lot C3 — noyau arithmetique de construction de l'objet `order`,
+    // partage avec les autres connecteurs PHP.
+    require_once __DIR__ . '/lib/mobupay-php/src/OrderPayload.php';
 }
+
+// PLAN-598 lot C1 — construction du detail de commande. PrestaShop n'autocharge pas
+// les classes d'un module : on la requiert explicitement.
+require_once __DIR__ . '/classes/MobupayOrderPayload.php';
 
 class Mobupay extends PaymentModule
 {
@@ -43,7 +50,7 @@ class Mobupay extends PaymentModule
     {
         $this->name = 'mobupay';
         $this->tab = 'payments_gateways';
-        $this->version = '1.0.0';
+        $this->version = '1.1.0';
         $this->author = 'Mobupay';
         $this->controllers = ['validation', 'webhook'];
         $this->is_eu_compatible = 1;
@@ -72,7 +79,14 @@ class Mobupay extends PaymentModule
             && $this->installDb()
             && Configuration::updateValue('MOBUPAY_TITLE', 'Carte bancaire (Mobupay)')
             && Configuration::updateValue('MOBUPAY_TEST_MODE', '1')
-            && Configuration::updateValue('MOBUPAY_API_BASE', 'https://api.mobupay.nc');
+            && Configuration::updateValue('MOBUPAY_API_BASE', 'https://api.mobupay.nc')
+            // PLAN-598 lot C1 — les deux transmissions sont ACTIVES par defaut. C'est
+            // ce qui permet au module Facturation de fonctionner sans que le marchand
+            // touche a quoi que ce soit : tout est deduit de la commande, il n'y a
+            // aucun champ a remplir. Le marchand qui ne le souhaite pas peut couper.
+            && Configuration::updateValue('MOBUPAY_SEND_ORDER_DETAILS', '1')
+            && Configuration::updateValue('MOBUPAY_SEND_CUSTOMER_DETAILS', '1')
+            && Configuration::updateValue('MOBUPAY_INVOICING', 'no');
     }
 
     public function uninstall()
@@ -81,6 +95,7 @@ class Mobupay extends PaymentModule
             'MOBUPAY_TITLE', 'MOBUPAY_TEST_MODE', 'MOBUPAY_TEST_API_KEY',
             'MOBUPAY_LIVE_API_KEY', 'MOBUPAY_WEBHOOK_SECRET', 'MOBUPAY_API_BASE',
             'MOBUPAY_OS_AWAITING',
+            'MOBUPAY_SEND_ORDER_DETAILS', 'MOBUPAY_SEND_CUSTOMER_DETAILS', 'MOBUPAY_INVOICING',
         ] as $key) {
             Configuration::deleteByName($key);
         }
@@ -301,7 +316,35 @@ class Mobupay extends PaymentModule
 
         try {
             $this->getClient()->refund($paymentId, $minor);
-            $order->setCurrentState((int) Configuration::get('PS_OS_REFUND'));
+
+            // « Rembourse » est un etat TERMINAL : il annonce au marchand que la
+            // commande entiere est revenue au client. Le poser sur un avoir PARTIEL
+            // ment sur la somme restant acquise -- constate en recette le 2026-08-27,
+            // un avoir de 10,00 EUR sur une commande de 65,81 EUR affichait la commande
+            // « Remboursee ». C'est d'ailleurs la politique que le webhook du module
+            // applique deja : `payment.partially_refunded` ne change pas l'etat, seul
+            // `payment.refunded` le fait.
+            //
+            // On compare donc le CUMUL des avoirs au total de la commande, et non le
+            // seul avoir courant : trois avoirs partiels qui soldent la commande
+            // doivent bien la faire basculer.
+            $refunded = (float) Db::getInstance()->getValue(
+                'SELECT SUM(`total_products_tax_incl` + `total_shipping_tax_incl`)'
+                . ' FROM `' . _DB_PREFIX_ . 'order_slip` WHERE `id_order` = ' . (int) $order->id
+            );
+            if ($refunded + 0.005 >= (float) $order->total_paid) {
+                $order->setCurrentState((int) Configuration::get('PS_OS_REFUND'));
+            } else {
+                PrestaShopLogger::addLog(
+                    'Mobupay: remboursement partiel de ' . $amount . ' (cumul ' . $refunded
+                    . ' sur ' . (float) $order->total_paid . ') pour la commande ' . (int) $order->id
+                    . ' : etat de commande inchange.',
+                    1,
+                    null,
+                    'Order',
+                    (int) $order->id
+                );
+            }
         } catch (\Mobupay\MobupayException $e) {
             PrestaShopLogger::addLog('Mobupay refund failed (order ' . (int) $order->id . '): ' . $e->getMessage(), 3, null, 'Order', (int) $order->id);
         }
@@ -326,18 +369,57 @@ class Mobupay extends PaymentModule
             Configuration::updateValue('MOBUPAY_TEST_MODE', (string) Tools::getValue('MOBUPAY_TEST_MODE'));
             Configuration::updateValue('MOBUPAY_TEST_API_KEY', trim((string) Tools::getValue('MOBUPAY_TEST_API_KEY')));
             Configuration::updateValue('MOBUPAY_LIVE_API_KEY', trim((string) Tools::getValue('MOBUPAY_LIVE_API_KEY')));
-            Configuration::updateValue('MOBUPAY_WEBHOOK_SECRET', trim((string) Tools::getValue('MOBUPAY_WEBHOOK_SECRET')));
             Configuration::updateValue('MOBUPAY_API_BASE', rtrim(trim((string) Tools::getValue('MOBUPAY_API_BASE')), '/'));
+            Configuration::updateValue('MOBUPAY_SEND_ORDER_DETAILS', (string) Tools::getValue('MOBUPAY_SEND_ORDER_DETAILS'));
+            Configuration::updateValue('MOBUPAY_SEND_CUSTOMER_DETAILS', (string) Tools::getValue('MOBUPAY_SEND_CUSTOMER_DETAILS'));
+            Configuration::updateValue('MOBUPAY_INVOICING', (string) Tools::getValue('MOBUPAY_INVOICING'));
             $output .= $this->displayConfirmation($this->l('Configuration enregistrée.'));
+            $output .= $this->verifyConnection();
         }
 
-        $webhookUrl = $this->context->link->getModuleLink($this->name, 'webhook', [], true);
-        $output .= $this->displayInformation(sprintf(
-            $this->l('URL de webhook à renseigner côté Mobupay (notificationUrl) : %s'),
-            '<code>' . htmlspecialchars($webhookUrl) . '</code>'
-        ));
-
         return $output . $this->renderForm();
+    }
+
+    /**
+     * PLAN-598 lot B — recupere le secret de signature TOUT SEUL, avec la cle qui
+     * vient d'etre saisie, et annonce l'environnement.
+     *
+     * Le marchand devait auparavant aller chercher ce secret dans son espace et le
+     * coller ici : deux secrets a saisir au lieu d'un, et une source d'erreur
+     * silencieuse (un secret absent ou mal copie ne se voit qu'au premier paiement,
+     * quand le webhook part en 403 et que la commande reste en attente).
+     *
+     * L'appel sert deux choses d'un coup : il pose le secret, et il PROUVE que la cle
+     * est valide. Un marchand qui colle une cle de test en croyant etre en production
+     * l'apprend maintenant plutot qu'a sa premiere vente.
+     *
+     * Un echec ne bloque JAMAIS l'enregistrement : les reglages sont deja ecrits.
+     */
+    private function verifyConnection()
+    {
+        if ($this->getApiKey() === '') {
+            return $this->displayWarning($this->isTestMode()
+                ? $this->l('Aucune clé API de test renseignée : la boutique ne pourra pas encaisser en mode test.')
+                : $this->l('Aucune clé API de production renseignée : la boutique ne pourra pas encaisser.'));
+        }
+
+        try {
+            $secret = $this->getClient()->getSigningSecret();
+        } catch (\Mobupay\MobupayException $e) {
+            PrestaShopLogger::addLog('Mobupay signing secret fetch failed: ' . $e->getMessage(), 2);
+
+            return $this->displayWarning($this->l('Réglages enregistrés, mais Mobupay n\'a pas pu être contacté pour vérifier votre clé. Vérifiez la clé et réenregistrez.'));
+        }
+
+        if ($secret === '') {
+            return $this->displayWarning($this->l('Réglages enregistrés, mais aucun secret de signature n\'a été renvoyé. Les paiements fonctionneront, mais les confirmations ne pourront pas être vérifiées.'));
+        }
+
+        Configuration::updateValue('MOBUPAY_WEBHOOK_SECRET', $secret);
+
+        return $this->displayConfirmation($this->isTestMode()
+            ? $this->l('Connexion à Mobupay vérifiée. Vous êtes en environnement de TEST : aucun paiement réel ne sera encaissé.')
+            : $this->l('Connexion à Mobupay vérifiée. Vous êtes en environnement de PRODUCTION : les paiements seront réels.'));
     }
 
     private function renderForm()
@@ -373,17 +455,52 @@ class Mobupay extends PaymentModule
                         'name' => 'MOBUPAY_LIVE_API_KEY',
                         'desc' => $this->l('Clé sk_live_* (disponible une fois votre dossier approuvé).'),
                     ],
-                    [
-                        'type' => 'text',
-                        'label' => $this->l('Secret de signature des webhooks'),
-                        'name' => 'MOBUPAY_WEBHOOK_SECRET',
-                        'desc' => $this->l('Secret whsec_* pour vérifier les webhooks (GET /api/v1/webhooks/signing-secret).'),
-                    ],
+                    // PLAN-598 lot B — le champ « Secret de signature des webhooks » a
+                    // ETE RETIRE : il est recupere automatiquement a l'enregistrement.
+                    // La cle API y donnait deja acces, aucun droit nouveau n'est
+                    // accorde. Il reste stocke sous la meme cle de configuration, donc
+                    // aucune migration : une boutique deja configuree continue de
+                    // fonctionner et le prochain enregistrement le rafraichit.
                     [
                         'type' => 'text',
                         'label' => $this->l('Base API'),
                         'name' => 'MOBUPAY_API_BASE',
                         'desc' => $this->l('Avancé. Production : https://api.mobupay.nc'),
+                    ],
+                    [
+                        'type' => 'switch',
+                        'label' => $this->l('Détail de la commande'),
+                        'name' => 'MOBUPAY_SEND_ORDER_DETAILS',
+                        'desc' => $this->l('Transmettre les articles, les taxes, les frais de port et les remises. Le client voit le récapitulatif de son panier sur la page de paiement, et vos factures Mobupay détaillent chaque ligne.'),
+                        'values' => [
+                            ['id' => 'items_on', 'value' => 1, 'label' => $this->l('Oui')],
+                            ['id' => 'items_off', 'value' => 0, 'label' => $this->l('Non')],
+                        ],
+                    ],
+                    [
+                        'type' => 'switch',
+                        'label' => $this->l('Coordonnées du client'),
+                        'name' => 'MOBUPAY_SEND_CUSTOMER_DETAILS',
+                        'desc' => $this->l('Transmettre nom, adresse de facturation, téléphone et adresse de livraison. Nécessaire pour qu\'une facture porte les mentions obligatoires.'),
+                        'values' => [
+                            ['id' => 'cust_on', 'value' => 1, 'label' => $this->l('Oui')],
+                            ['id' => 'cust_off', 'value' => 0, 'label' => $this->l('Non')],
+                        ],
+                    ],
+                    [
+                        'type' => 'select',
+                        'label' => $this->l('Facture Mobupay'),
+                        'name' => 'MOBUPAY_INVOICING',
+                        'desc' => $this->l('Établir une facture Mobupay pour chaque encaissement. Si des mentions obligatoires manquent, le paiement aboutit quand même et la facture reste en brouillon, à compléter depuis votre espace marchand.'),
+                        'options' => [
+                            'query' => [
+                                ['id' => 'no', 'name' => $this->l('Ne pas établir de facture')],
+                                ['id' => 'yes', 'name' => $this->l('Établir une facture pour chaque paiement')],
+                                ['id' => 'yes_send', 'name' => $this->l('Établir et envoyer la facture au client')],
+                            ],
+                            'id' => 'id',
+                            'name' => 'name',
+                        ],
                     ],
                 ],
                 'submit' => ['title' => $this->l('Enregistrer')],
@@ -402,8 +519,10 @@ class Mobupay extends PaymentModule
             'MOBUPAY_TEST_MODE' => Configuration::get('MOBUPAY_TEST_MODE'),
             'MOBUPAY_TEST_API_KEY' => Configuration::get('MOBUPAY_TEST_API_KEY'),
             'MOBUPAY_LIVE_API_KEY' => Configuration::get('MOBUPAY_LIVE_API_KEY'),
-            'MOBUPAY_WEBHOOK_SECRET' => Configuration::get('MOBUPAY_WEBHOOK_SECRET'),
             'MOBUPAY_API_BASE' => Configuration::get('MOBUPAY_API_BASE'),
+            'MOBUPAY_SEND_ORDER_DETAILS' => Configuration::get('MOBUPAY_SEND_ORDER_DETAILS'),
+            'MOBUPAY_SEND_CUSTOMER_DETAILS' => Configuration::get('MOBUPAY_SEND_CUSTOMER_DETAILS'),
+            'MOBUPAY_INVOICING' => Configuration::get('MOBUPAY_INVOICING'),
         ];
 
         return $helper->generateForm([$fields_form]);
