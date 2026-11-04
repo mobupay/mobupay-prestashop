@@ -50,7 +50,7 @@ class Mobupay extends PaymentModule
     {
         $this->name = 'mobupay';
         $this->tab = 'payments_gateways';
-        $this->version = '1.1.0';
+        $this->version = '1.3.0';
         $this->author = 'Mobupay';
         $this->controllers = ['validation', 'webhook'];
         $this->is_eu_compatible = 1;
@@ -86,7 +86,9 @@ class Mobupay extends PaymentModule
             // aucun champ a remplir. Le marchand qui ne le souhaite pas peut couper.
             && Configuration::updateValue('MOBUPAY_SEND_ORDER_DETAILS', '1')
             && Configuration::updateValue('MOBUPAY_SEND_CUSTOMER_DETAILS', '1')
-            && Configuration::updateValue('MOBUPAY_INVOICING', 'no');
+            && Configuration::updateValue('MOBUPAY_INVOICING', 'no')
+            && Configuration::updateValue('MOBUPAY_OPERATION_TYPE', 'GOODS')
+            && Configuration::updateValue('MOBUPAY_STORE_ID', '');
     }
 
     public function uninstall()
@@ -96,6 +98,7 @@ class Mobupay extends PaymentModule
             'MOBUPAY_LIVE_API_KEY', 'MOBUPAY_WEBHOOK_SECRET', 'MOBUPAY_API_BASE',
             'MOBUPAY_OS_AWAITING',
             'MOBUPAY_SEND_ORDER_DETAILS', 'MOBUPAY_SEND_CUSTOMER_DETAILS', 'MOBUPAY_INVOICING',
+            'MOBUPAY_OPERATION_TYPE', 'MOBUPAY_STORE_ID',
         ] as $key) {
             Configuration::deleteByName($key);
         }
@@ -333,7 +336,21 @@ class Mobupay extends PaymentModule
                 . ' FROM `' . _DB_PREFIX_ . 'order_slip` WHERE `id_order` = ' . (int) $order->id
             );
             if ($refunded + 0.005 >= (float) $order->total_paid) {
-                $order->setCurrentState((int) Configuration::get('PS_OS_REFUND'));
+                // PLAN-960 — Le webhook `payment.refunded` du MEME remboursement peut
+                // arriver pendant l'appel ci-dessus et poser cet etat le premier : sans
+                // relecture, la commande recevait deux lignes « Remboursee » et le client
+                // deux courriels. Meme verrou que le webhook, et etat RELU apres lui.
+                $lock = 'mobupay_order_' . (int) $order->id;
+                Db::getInstance()->getValue('SELECT GET_LOCK("' . pSQL($lock) . '", 10)');
+                try {
+                    $relue = new Order((int) $order->id);
+                    $rembourse = (int) Configuration::get('PS_OS_REFUND');
+                    if ((int) $relue->getCurrentState() !== $rembourse) {
+                        $relue->setCurrentState($rembourse);
+                    }
+                } finally {
+                    Db::getInstance()->getValue('SELECT RELEASE_LOCK("' . pSQL($lock) . '")');
+                }
             } else {
                 PrestaShopLogger::addLog(
                     'Mobupay: remboursement partiel de ' . $amount . ' (cumul ' . $refunded
@@ -373,6 +390,8 @@ class Mobupay extends PaymentModule
             Configuration::updateValue('MOBUPAY_SEND_ORDER_DETAILS', (string) Tools::getValue('MOBUPAY_SEND_ORDER_DETAILS'));
             Configuration::updateValue('MOBUPAY_SEND_CUSTOMER_DETAILS', (string) Tools::getValue('MOBUPAY_SEND_CUSTOMER_DETAILS'));
             Configuration::updateValue('MOBUPAY_INVOICING', (string) Tools::getValue('MOBUPAY_INVOICING'));
+            Configuration::updateValue('MOBUPAY_OPERATION_TYPE', (string) Tools::getValue('MOBUPAY_OPERATION_TYPE'));
+            Configuration::updateValue('MOBUPAY_STORE_ID', trim((string) Tools::getValue('MOBUPAY_STORE_ID')));
             $output .= $this->displayConfirmation($this->l('Configuration enregistrée.'));
             $output .= $this->verifyConnection();
         }
@@ -502,6 +521,35 @@ class Mobupay extends PaymentModule
                             'name' => 'name',
                         ],
                     ],
+                    // Mention obligatoire de la facture (decret 2022-1299). Mobupay
+                    // ne la devine pas : biens et services ne portent pas les memes
+                    // mentions, et une facture emise ne se corrige que par un avoir.
+                    // Sans ce reglage, toute facture demandee restait un brouillon.
+                    [
+                        'type' => 'select',
+                        'label' => $this->l('Nature de l\'opération'),
+                        'name' => 'MOBUPAY_OPERATION_TYPE',
+                        'desc' => $this->l('Mention obligatoire de la facture. Une boutique qui vend des produits laisse « Livraison de biens ». Choisissez « Les deux » si vos commandes mêlent produits et prestations.'),
+                        'options' => [
+                            'query' => [
+                                ['id' => 'GOODS', 'name' => $this->l('Livraison de biens')],
+                                ['id' => 'SERVICES', 'name' => $this->l('Prestation de services')],
+                                ['id' => 'MIXED', 'name' => $this->l('Les deux')],
+                            ],
+                            'id' => 'id',
+                            'name' => 'name',
+                        ],
+                    ],
+                    // PLAN-621 — multi-boutique. Facultatif, et il doit le rester :
+                    // la voie RECOMMANDEE est de rattacher la cle API a sa boutique
+                    // depuis l'espace marchand, auquel cas ce champ reste vide et le
+                    // site est reconnu tout seul.
+                    [
+                        'type' => 'text',
+                        'label' => $this->l('Boutique Mobupay'),
+                        'name' => 'MOBUPAY_STORE_ID',
+                        'desc' => $this->l('Code de la boutique Mobupay a laquelle rattacher les paiements de ce site (par exemple PAITA). A remplir uniquement si la meme cle API equipe plusieurs sites : sinon, rattachez la cle a sa boutique depuis votre espace marchand et laissez ce champ vide.'),
+                    ],
                 ],
                 'submit' => ['title' => $this->l('Enregistrer')],
             ],
@@ -523,6 +571,8 @@ class Mobupay extends PaymentModule
             'MOBUPAY_SEND_ORDER_DETAILS' => Configuration::get('MOBUPAY_SEND_ORDER_DETAILS'),
             'MOBUPAY_SEND_CUSTOMER_DETAILS' => Configuration::get('MOBUPAY_SEND_CUSTOMER_DETAILS'),
             'MOBUPAY_INVOICING' => Configuration::get('MOBUPAY_INVOICING'),
+            'MOBUPAY_OPERATION_TYPE' => Configuration::get('MOBUPAY_OPERATION_TYPE'),
+            'MOBUPAY_STORE_ID' => Configuration::get('MOBUPAY_STORE_ID'),
         ];
 
         return $helper->generateForm([$fields_form]);

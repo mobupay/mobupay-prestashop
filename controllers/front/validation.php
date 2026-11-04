@@ -87,6 +87,14 @@ class MobupayValidationModuleFrontController extends ModuleFrontController
             $opts['email'] = $customer->email; // omis si absent (l'API n'accepte pas null)
         }
 
+        // PLAN-621 — boutique emettrice. Champ de PREMIER NIVEAU : le SDK fusionne
+        // `$opts` a la racine du corps. Dans `order`, une cle inconnue serait
+        // supprimee en silence.
+        $storeId = trim((string) Configuration::get('MOBUPAY_STORE_ID'));
+        if ($storeId !== '') {
+            $opts['storeId'] = $storeId;
+        }
+
         // PLAN-598 lot C1 — detail complet de la commande : articles, taxes par ligne,
         // frais de port, remises, et coordonnees du client. Sans cela, le module
         // Facturation ne pouvait produire qu'une facture a une seule ligne, sans nom
@@ -96,7 +104,8 @@ class MobupayValidationModuleFrontController extends ModuleFrontController
             $currency,
             (bool) Configuration::get('MOBUPAY_SEND_ORDER_DETAILS'),
             (bool) Configuration::get('MOBUPAY_SEND_CUSTOMER_DETAILS'),
-            (string) Configuration::get('MOBUPAY_INVOICING')
+            (string) Configuration::get('MOBUPAY_INVOICING'),
+            (string) Configuration::get('MOBUPAY_OPERATION_TYPE')
         );
         foreach ($built['notes'] as $note) {
             PrestaShopLogger::addLog('Mobupay order payload (order ' . $orderId . '): ' . $note, 1, null, 'Order', $orderId);

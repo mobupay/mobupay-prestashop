@@ -35,11 +35,12 @@ class MobupayOrderPayload
      * @param Currency $currency
      * @param bool     $withItems
      * @param bool     $withCustomer
-     * @param string   $invoicing 'no' | 'yes' | 'yes_send'
+     * @param string   $invoicing     'no' | 'yes' | 'yes_send'
+     * @param string   $operationType 'GOODS' | 'SERVICES' | 'MIXED'
      *
      * @return array{order: array, degraded: bool, notes: array}
      */
-    public static function build($order, $currency, $withItems, $withCustomer, $invoicing = 'no')
+    public static function build($order, $currency, $withItems, $withCustomer, $invoicing = 'no', $operationType = 'GOODS')
     {
         $iso = (string) $currency->iso_code;
         $amount = \Mobupay\OrderPayload::toMinorUnits($order->total_paid, $iso);
@@ -92,9 +93,32 @@ class MobupayOrderPayload
             if ($invoicing === 'yes_send') {
                 $payload['invoicing']['send'] = true;
             }
+            // Mention obligatoire (decret 2022-1299) : sans elle, la facture est
+            // creee en brouillon et n'est JAMAIS emise. On ne la devine pas, le
+            // marchand la declare une fois dans les reglages.
+            $payload['invoicing']['operationType'] = self::normalizeOperationType($operationType);
         }
 
         return array('order' => $payload, 'degraded' => $degraded, 'notes' => $notes);
+    }
+
+    /**
+     * Nature de l'operation, bornee aux trois valeurs que l'API accepte.
+     *
+     * Une valeur inconnue -- reglage jamais enregistre depuis la mise a jour --
+     * retombe sur la livraison de biens, qui est le cas d'une boutique en ligne.
+     * Envoyer une valeur hors domaine ferait refuser la charge utile, donc perdre
+     * la vente.
+     *
+     * @param string $value
+     *
+     * @return string
+     */
+    private static function normalizeOperationType($value)
+    {
+        $value = Tools::strtoupper(trim((string) $value));
+
+        return in_array($value, array('GOODS', 'SERVICES', 'MIXED'), true) ? $value : 'GOODS';
     }
 
     /**

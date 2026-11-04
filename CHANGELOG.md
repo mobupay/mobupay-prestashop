@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0 — 2026-11-04
+
+- **Plusieurs remboursements partiels**, jusqu'au montant payé : l'API les accepte désormais. Chaque avoir rembourse son montant ; la commande passe « Remboursée » quand le cumul des avoirs la solde.
+- **Un remboursement partiel laisse une trace** : message privé sur la commande, avec ce remboursement, le total déjà remboursé et ce qui reste. Le README l'annonçait, le code ne le faisait pas.
+- **Plus de double « Remboursée »** : l'avoir qui solde la commande relit son état sous le même verrou que le webhook. Le webhook du même remboursement pouvait poser l'état en premier, et le client recevait deux courriels.
+- Boutique Mobupay de rattachement (multi-boutique).
+
+## 1.2.0 — 2026-08-27
+
+- **Nouveau réglage « Nature de l'opération »** : livraison de biens, prestation de services, ou les deux. C'est une mention obligatoire de la facture (décret 2022-1299) que Mobupay refuse de deviner, biens et services ne portant pas les mêmes mentions et une facture émise ne se corrigeant que par un avoir. **Sans elle, toute facture demandée restait un brouillon à compléter à la main** : le réglage « Facture Mobupay » ne produisait donc jamais de facture émise. Le réglage vaut « Livraison de biens » par défaut, ce qui est le cas d'une boutique en ligne, et il n'est demandé qu'une fois.
+
 ## 1.1.0 — 2026-08-27
 
 - **Un seul secret à saisir.** Le champ « Secret de signature des webhooks » est retiré de la configuration : le module le récupère lui-même à partir de la clé API, qui y donnait déjà accès. L'enregistrement vérifie du même coup la validité de la clé et annonce l'environnement, test ou production, pour qu'une boutique ne parte pas en production avec une clé de test sans le savoir. Aucune migration : la clé de configuration ne change pas.

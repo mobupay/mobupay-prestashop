@@ -100,7 +100,11 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
                     $this->setState($order, (int) Configuration::get('PS_OS_REFUND'));
                     break;
                 case 'payment.partially_refunded':
-                    // Remboursement partiel : trace en historique sans changer l'etat global.
+                    // Remboursement partiel : l'etat de la commande ne change pas, mais il
+                    // en reste une TRACE, visible du marchand sur la commande (message
+                    // prive). PLAN-960 : plusieurs partiels sont possibles jusqu'au total ;
+                    // le message dit ce remboursement, le cumul et ce qui reste.
+                    $this->noteRemboursement($order, $data);
                     break;
                 default:
                     break;
@@ -187,6 +191,36 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
         }
 
         $order->setCurrentState((int) $newStateId);
+    }
+
+    /**
+     * Message PRIVE sur la commande pour un remboursement partiel Mobupay.
+     *
+     * Montants dans la devise d'ORIGINE (`refundOriginalAmount`, ...), jamais `amount`,
+     * qui est en centimes d'euro internes. Aucun avoir n'est cree : un remboursement
+     * lance depuis le back-office a deja le sien, et en creer un ici le compterait deux
+     * fois.
+     */
+    private function noteRemboursement(Order $order, array $data)
+    {
+        $iso = Currency::getIsoCodeById((int) $order->id_currency);
+        $fmt = function ($minor) use ($iso) {
+            if ($minor === null || $minor === '') {
+                return '?';
+            }
+            $valeur = strtoupper((string) $iso) === 'XPF' ? (float) $minor : ((float) $minor) / 100;
+            return number_format($valeur, strtoupper((string) $iso) === 'XPF' ? 0 : 2, ',', ' ') . ' ' . $iso;
+        };
+        $message = new Message();
+        $message->id_order = (int) $order->id;
+        $message->private = 1;
+        $message->message = sprintf(
+            'Remboursement partiel Mobupay de %s. Total remboursé : %s, reste remboursable : %s.',
+            $fmt($data['refundOriginalAmount'] ?? null),
+            $fmt($data['totalRefundedOriginalAmount'] ?? null),
+            $fmt($data['remainingOriginalAmount'] ?? null)
+        );
+        $message->add();
     }
 
     /** True si la commande est dans un etat « paye ». */
