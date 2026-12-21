@@ -50,7 +50,7 @@ class Mobupay extends PaymentModule
     {
         $this->name = 'mobupay';
         $this->tab = 'payments_gateways';
-        $this->version = '1.3.0';
+        $this->version = '1.3.1';
         $this->author = 'Mobupay';
         $this->controllers = ['validation', 'webhook'];
         $this->is_eu_compatible = 1;

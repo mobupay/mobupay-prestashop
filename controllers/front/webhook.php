@@ -82,33 +82,7 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
         $type = isset($event['type']) ? (string) $event['type'] : '';
 
         try {
-            switch ($type) {
-                case 'payment.captured':
-                case 'payment.authorized':
-                    $this->markPaid($order, $paymentId, $data);
-                    break;
-                case 'payment.failed':
-                    $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
-                    break;
-                case 'payment.expired':
-                case 'payment.cancelled':
-                    if (!$this->isPaid($order)) {
-                        $this->setState($order, (int) Configuration::get('PS_OS_CANCELED'));
-                    }
-                    break;
-                case 'payment.refunded':
-                    $this->setState($order, (int) Configuration::get('PS_OS_REFUND'));
-                    break;
-                case 'payment.partially_refunded':
-                    // Remboursement partiel : l'etat de la commande ne change pas, mais il
-                    // en reste une TRACE, visible du marchand sur la commande (message
-                    // prive). PLAN-960 : plusieurs partiels sont possibles jusqu'au total ;
-                    // le message dit ce remboursement, le cumul et ce qui reste.
-                    $this->noteRemboursement($order, $data);
-                    break;
-                default:
-                    break;
-            }
+            $this->applyEvent($order, $type, $paymentId, $data);
         } catch (Exception $e) {
             // La reservation est rendue : sans cela, un echec transitoire condamnerait
             // l'evenement, que Mobupay ne pourrait plus rejouer.
@@ -125,6 +99,47 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
         $this->respond(200);
     }
 
+    /**
+     * Aiguille un evenement deja verifie, reserve et verrouille vers son effet sur la
+     * commande. Appelee uniquement par postProcess(), apres claimEvent() et GET_LOCK.
+     */
+    private function applyEvent(Order $order, $type, $paymentId, array $data)
+    {
+        switch ($type) {
+            case 'payment.captured':
+            case 'payment.authorized':
+                $this->markPaid($order, $paymentId, $data);
+                break;
+            case 'payment.failed':
+                if (!$this->isPaid($order)) {
+                    $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
+                } else {
+                    // Echec tardif ou rejoue (premiere tentative refusee, seconde
+                    // aboutie) : une commande payee ne repasse jamais en erreur.
+                    PrestaShopLogger::addLog('Mobupay webhook: payment.failed ignore, commande deja payee ' . (int) $order->id, 1, null, 'Order', (int) $order->id);
+                }
+                break;
+            case 'payment.expired':
+            case 'payment.cancelled':
+                if (!$this->isPaid($order)) {
+                    $this->setState($order, (int) Configuration::get('PS_OS_CANCELED'));
+                }
+                break;
+            case 'payment.refunded':
+                $this->setState($order, (int) Configuration::get('PS_OS_REFUND'));
+                break;
+            case 'payment.partially_refunded':
+                // Remboursement partiel : l'etat de la commande ne change pas, mais il
+                // en reste une TRACE, visible du marchand sur la commande (message
+                // prive). PLAN-960 : plusieurs partiels sont possibles jusqu'au total ;
+                // le message dit ce remboursement, le cumul et ce qui reste.
+                $this->noteRemboursement($order, $data);
+                break;
+            default:
+                break;
+        }
+    }
+
     /** Passe la commande en « paiement accepte » (idempotent) + enregistre le paiement. */
     private function markPaid(Order $order, $paymentId, $data = [])
     {
@@ -136,21 +151,33 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
         // vient du SYSTEME DE PAIEMENT (webhook signe), jamais du panier. Si le
         // montant confirme par Mobupay ne correspond pas au total de la commande,
         // on passe en erreur de paiement au lieu de valider.
+        //
+        // Le montant confirme est celui de la devise de la COMMANDE : `grossAmount`
+        // et `originalCurrency` (francs XPF, centimes EUR). `amount` et `currency`
+        // sont en centimes d'euro, quelle que soit la devise de la commande : on ne
+        // s'y replie que si l'un des deux champs d'origine manque.
         $currency = new Currency((int) $order->id_currency);
         $expected = Mobupay::toMinorUnits((float) $order->total_paid, $currency->iso_code);
-        $confirmed = isset($data['amount']) ? (int) $data['amount'] : null;
-        $confirmedCurrency = isset($data['currency']) ? strtoupper((string) $data['currency']) : $currency->iso_code;
-        if ($confirmed !== null && ($confirmed !== $expected || $confirmedCurrency !== strtoupper($currency->iso_code))) {
-            PrestaShopLogger::addLog(
-                'Mobupay webhook: montant confirme (' . $confirmed . ') != total commande (' . $expected . ') pour la commande ' . (int) $order->id,
-                3,
-                null,
-                'Order',
-                (int) $order->id
-            );
-            $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
+        $orderIso = self::isoCode($currency->iso_code);
+        $confirmation = self::confirmedAmount($data, $currency->iso_code);
+        if ($confirmation !== null) {
+            list($confirmed, $confirmedCurrency) = $confirmation;
+            if ($confirmed === null || $confirmedCurrency === null || $orderIso === null
+                || $confirmed !== $expected || $confirmedCurrency !== $orderIso) {
+                // Le journal ne recoit que des valeurs normalisees (entiers, code ISO),
+                // jamais la valeur brute de l'evenement.
+                PrestaShopLogger::addLog(
+                    'Mobupay webhook: montant confirme (' . ($confirmed === null ? '?' : $confirmed) . ' ' . ($confirmedCurrency === null ? '?' : $confirmedCurrency) . ')'
+                    . ' != total commande (' . $expected . ' ' . ($orderIso === null ? '?' : $orderIso) . ') pour la commande ' . (int) $order->id,
+                    3,
+                    null,
+                    'Order',
+                    (int) $order->id
+                );
+                $this->setState($order, (int) Configuration::get('PS_OS_ERROR'));
 
-            return;
+                return;
+            }
         }
 
         // Deuxieme filet, independant de l'etat : une transaction deja enregistree ne
@@ -173,6 +200,59 @@ class MobupayWebhookModuleFrontController extends ModuleFrontController
         );
 
         $this->setState($order, (int) Configuration::get('PS_OS_PAYMENT'));
+    }
+
+    /**
+     * Montant confirme par l'evenement, en unite mineure, et sa devise.
+     *
+     * Rend `null` si l'evenement ne porte aucun montant (aucun controle, comme en
+     * 1.3.0). Sinon `[montant, devise]`, ou chaque element vaut `null` quand la
+     * valeur recue est mal formee : c'est alors un ecart, jamais une absence.
+     * `grossAmount` / `originalCurrency` d'abord ; `amount` / `currency` seulement si
+     * l'un des deux est ABSENT (une devise absente vaut celle de la commande).
+     */
+    private static function confirmedAmount(array $data, $orderIso)
+    {
+        if (self::isPresent($data, 'grossAmount') && self::isPresent($data, 'originalCurrency')) {
+            return [self::minorUnits($data['grossAmount']), self::isoCode($data['originalCurrency'])];
+        }
+        if (self::isPresent($data, 'amount')) {
+            $devise = self::isPresent($data, 'currency') ? $data['currency'] : $orderIso;
+
+            return [self::minorUnits($data['amount']), self::isoCode($devise)];
+        }
+
+        return null;
+    }
+
+    /** Champ present : cle presente, ni null ni chaine vide. Zero est PRESENT. */
+    private static function isPresent(array $data, $key)
+    {
+        return array_key_exists($key, $data) && $data[$key] !== null && $data[$key] !== '';
+    }
+
+    /** Entier >= 0, recu en entier ou en chaine de chiffres ; null sinon. */
+    private static function minorUnits($value)
+    {
+        if (is_int($value)) {
+            return $value >= 0 ? $value : null;
+        }
+        if (is_string($value) && ctype_digit($value)) {
+            return (int) $value;
+        }
+
+        return null;
+    }
+
+    /** Code ISO 4217 normalise (trois lettres majuscules) ; null sinon. */
+    private static function isoCode($value)
+    {
+        if (!is_string($value)) {
+            return null;
+        }
+        $iso = strtoupper(trim($value));
+
+        return preg_match('/^[A-Z]{3}$/', $iso) ? $iso : null;
     }
 
     /**

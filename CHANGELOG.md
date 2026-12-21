@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.1 — 2026-12-21
+
+- **Correction, une commande payée en XPF passait en « Erreur de paiement ».** Le contrôle du montant comparait le montant confirmé par Mobupay, exprimé en centimes d'euro, au total de la commande en francs : toute commande en XPF était classée en erreur alors que le paiement avait abouti. Le montant confirmé est désormais lu dans la devise de la commande (`grossAmount`, `originalCurrency`), et la commande passe « Paiement accepté ». Les commandes en EUR n'étaient pas touchées. Les commandes déjà classées en erreur ne sont pas modifiées par la mise à jour : repassez-les à la main.
+- **Un écart réel reste signalé.** Un montant confirmé différent du total, même d'une unité, ou une devise différente de celle de la commande, passe toujours la commande en « Erreur de paiement », et le journal indique désormais les deux montants avec leur devise. Un montant mal formé dans la notification est traité comme un écart.
+- **Correction, une notification d'échec tardive ne fait plus repasser une commande payée en erreur.** `payment.failed` passe la commande en « Erreur de paiement » seulement si elle n'est pas déjà payée (par exemple quand une première tentative a été refusée et la seconde acceptée).
+
 ## 1.3.0 — 2026-11-04
 
 - **Plusieurs remboursements partiels**, jusqu'au montant payé : l'API les accepte désormais. Chaque avoir rembourse son montant ; la commande passe « Remboursée » quand le cumul des avoirs la solde.

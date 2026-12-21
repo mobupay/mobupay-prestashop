@@ -50,8 +50,8 @@ automatiquement à chaque paiement ; aucun enregistrement manuel n'est nécessai
 2. Le contrôleur `validation` crée la commande dans l'état **En attente du paiement Mobupay**, puis crée une session Mobupay (`reference` = référence de commande, `externalId` = id de commande, `Idempotency-Key` anti double-paiement) et redirige vers la page hébergée.
 3. Le client paie. Mobupay envoie un **webhook signé** à `notificationUrl`.
 4. Le contrôleur `webhook` **vérifie la signature** (`Webhook::verify`, V2 anti-rejeu + repli V1), rapproche la commande via `externalId`, puis :
-   - `payment.captured` / `payment.authorized` → **Paiement accepté** (+ enregistrement de la transaction) ;
-   - `payment.failed` → **Erreur de paiement** ;
+   - `payment.captured` / `payment.authorized` → **Paiement accepté** (+ enregistrement de la transaction) si le montant confirmé, lu dans la devise de la commande (`grossAmount`, `originalCurrency`), égale son total ; sinon **Erreur de paiement** ;
+   - `payment.failed` → **Erreur de paiement**, sauf si la commande est déjà payée (depuis la 1.3.1) ;
    - `payment.expired` / `payment.cancelled` → **Annulée** (si non payée) ;
    - `payment.refunded` → **Remboursée** ;
    - `payment.partially_refunded` → trace en historique.
@@ -70,7 +70,7 @@ la création d'un avoir déclenche `hookActionOrderSlipAdd`, qui appelle l'API M
 | Scénario | Attendu |
 |---|---|
 | Paiement réussi | Commande « En attente Mobupay » → « Paiement accepté » après `payment.captured` |
-| Refus carte | `payment.failed` → « Erreur de paiement » |
+| Refus carte | `payment.failed` → « Erreur de paiement », sauf si la commande est déjà payée (alors inchangée) |
 | Abandon / fermeture onglet | Pas de webhook capture ; à l'expiration, `payment.expired` → « Annulée » |
 | Double soumission (même panier) | Idempotency-Key → un seul paiement |
 | Rejeu de webhook (même `event.id`) | Ignoré (idempotence receiver) |
